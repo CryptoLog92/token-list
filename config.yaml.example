@@ -1,0 +1,47 @@
+# ============================================================
+# Polymarket HFT Bot — Configuration
+# ============================================================
+# Copy this file to config.yaml and fill in your API keys.
+# The bot runs in dry-run mode by default (no real orders).
+
+# -- Polymarket CLOB API credentials -------------------------
+polymarket_api_url: "https://clob.polymarket.com"
+polymarket_ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+polymarket_api_key: ""
+polymarket_api_secret: ""
+polymarket_passphrase: ""
+
+# -- External prediction source API keys ---------------------
+tradingview_api_key: ""      # optional — public endpoint works without key
+cryptoquant_api_key: ""      # https://cryptoquant.com
+coinglass_api_key: ""        # https://coinglass.com
+
+# -- BTC prediction market condition IDs on Polymarket -------
+# Find these on polymarket.com for the BTC markets you want to trade.
+# Example (replace with real IDs):
+btc_condition_ids:
+  - "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+
+# -- Capital & mode ------------------------------------------
+capital_usd: 10000.0
+dry_run: true                # set to false for live trading
+log_level: "INFO"            # DEBUG | INFO | WARNING | ERROR
+
+# -- Risk management -----------------------------------------
+risk:
+  max_position_pct: 0.005    # 0.5% of capital per trade
+  daily_loss_limit_pct: 0.02 # 2% daily drawdown limit
+  max_open_positions: 50
+  sideways_scale: 0.4        # smaller positions in sideways markets
+  trend_scale: 1.0           # full size in trending markets
+  min_spread_threshold: 0.003  # 0.3% minimum edge to trade
+  max_spread_threshold: 0.05   # 5% — ignore outlier spreads
+  cooldown_after_loss_s: 5.0   # pause after a losing trade
+
+# -- Execution -----------------------------------------------
+execution:
+  max_latency_ms: 100.0      # detection-to-trade target
+  order_timeout_s: 2.0
+  max_orders_per_second: 1000
+  retry_attempts: 2
+  retry_delay_ms: 10.0
