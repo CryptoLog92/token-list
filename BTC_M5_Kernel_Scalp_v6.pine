@@ -1,5 +1,5 @@
 //@version=6
-strategy("BTC M5 Scalp - Kernel Regression Adaptative (Anti-Repaint)",
+strategy("BTC M5 Wave Catcher - Full Adaptive Engine (Anti-Repaint)",
      overlay = true,
      default_qty_type  = strategy.fixed,
      commission_type   = strategy.commission.percent,
@@ -11,187 +11,454 @@ strategy("BTC M5 Scalp - Kernel Regression Adaptative (Anti-Repaint)",
      calc_on_every_tick = false
      )
 
-// ════════════════════════════════════════
-// PARAMÈTRES
-// ════════════════════════════════════════
-risk_percent = input.float(1.0, "Risk % par trade", minval=0.5, maxval=2.0, step=0.1)
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  1. PARAMÈTRES GLOBAUX                                        ║
+// ╚════════════════════════════════════════════════════════════════╝
+grp_risk   = "── Risk Management ──"
+risk_pct   = input.float(1.0, "Risk % par trade", minval=0.3, maxval=3.0, step=0.1, group=grp_risk)
+atr_sl     = input.float(1.2, "SL × ATR", step=0.05, group=grp_risk)
+rr_trend   = input.float(2.0, "R:R en Trending", step=0.1, group=grp_risk)
+rr_range   = input.float(1.3, "R:R en Range", step=0.1, group=grp_risk)
+
+grp_kern   = "── Kernel Regression ──"
+kern_len   = input.int(25, "Kernel Lookback base", minval=10, maxval=60, group=grp_kern)
+kern_r     = input.float(8.0, "Relative Weighting (r)", minval=1.0, step=0.5, group=grp_kern)
+kern_x0    = input.int(15, "Start Regression Bar", minval=5, group=grp_kern)
+
+grp_reg    = "── Regime Detection ──"
+adx_len    = input.int(14, "ADX Length", group=grp_reg)
+atr_len    = input.int(14, "ATR Length", group=grp_reg)
+bb_len     = input.int(20, "BB Length (regime)", group=grp_reg)
+regime_lookback = input.int(100, "ATR Percentile Lookback", group=grp_reg)
+
+grp_ind    = "── Indicators ──"
+rsi_len    = input.int(14, "RSI Length", group=grp_ind)
+stoch_len  = input.int(14, "StochRSI Length", group=grp_ind)
+stoch_k    = input.int(3, "StochRSI K", group=grp_ind)
+stoch_d    = input.int(3, "StochRSI D", group=grp_ind)
+mfi_len    = input.int(14, "MFI Length", group=grp_ind)
+cci_len    = input.int(20, "CCI Length", group=grp_ind)
+
+grp_pa     = "── Price Action ──"
+pivot_len  = input.int(5, "Pivot Lookback", group=grp_pa)
+body_ratio = input.float(0.55, "Min Body Ratio (candle)", step=0.05, group=grp_pa)
+
+grp_vol    = "── Volume ──"
+vol_sma_len = input.int(20, "Volume SMA Length", group=grp_vol)
+vol_climax  = input.float(2.0, "Volume Climax × SMA", step=0.1, group=grp_vol)
+
+grp_mtf    = "── Multi-Timeframe ──"
+use_15m    = input.bool(true, "Utiliser 15m", group=grp_mtf)
+use_1h     = input.bool(true, "Utiliser 1h", group=grp_mtf)
+use_4h     = input.bool(true, "Utiliser 4h", group=grp_mtf)
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  2. ANTI-REPAINT : HELPER FUNCTION                            ║
+// ╚════════════════════════════════════════════════════════════════╝
+// Toute donnée HTF passe par [1] + lookahead_off + isconfirmed gate
+// Cela garantit qu'on ne voit JAMAIS la barre HTF en cours
+
+safe_htf(sym, tf, expr) =>
+    raw = request.security(sym, tf, expr[1], lookahead = barmerge.lookahead_off)
+    barstate.isconfirmed ? raw : raw[1]
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  3. REGIME DETECTION ENGINE (adaptatif)                       ║
+// ╚════════════════════════════════════════════════════════════════╝
+// 3 régimes : TRENDING (1), RANGING (0), VOLATILE (-1)
+// Basé sur : ADX + ATR percentile + Bollinger Bandwidth
+// Tout est relatif, aucun seuil fixe
+
+// --- ADX (force de tendance) ---
+[di_plus, di_minus, adx_val] = ta.dmi(adx_len, adx_len)
+
+// ADX adaptatif : on compare à sa propre SMA
+adx_sma   = ta.sma(adx_val, 50)
+adx_strong = adx_val > adx_sma * 1.1   // tendance forte = ADX au-dessus de sa moyenne
+adx_weak   = adx_val < adx_sma * 0.85  // pas de tendance
+
+// --- ATR Percentile (volatilité relative) ---
+atr_val = ta.atr(atr_len)
+atr_sma = ta.sma(atr_val, 20)
+
+// Percentile rank de l'ATR sur N barres
+atr_pctrank = ta.percentrank(atr_val, regime_lookback)
+vol_high = atr_pctrank > 75  // volatilité dans le top 25%
+vol_low  = atr_pctrank < 30  // volatilité dans le bottom 30%
+
+// --- Bollinger Bandwidth (compression / expansion) ---
+bb_basis = ta.sma(close, bb_len)
+bb_dev   = ta.stdev(close, bb_len)
+bb_upper = bb_basis + 2 * bb_dev
+bb_lower = bb_basis - 2 * bb_dev
+bb_width = bb_basis > 0 ? (bb_upper - bb_lower) / bb_basis : 0.0
+bb_w_sma = ta.sma(bb_width, 50)
+
+bb_squeeze    = bb_width < bb_w_sma * 0.75   // compression = range
+bb_expansion  = bb_width > bb_w_sma * 1.3    // expansion = breakout/volatile
+
+// --- Classification du régime ---
+//  1 = TRENDING  : ADX fort + pas en squeeze
+//  0 = RANGING   : ADX faible + squeeze + vol basse
+// -1 = VOLATILE  : vol haute + expansion BB
+var int regime = 0
+if adx_strong and not bb_squeeze
+    regime := 1
+else if vol_high and bb_expansion
+    regime := -1
+else if adx_weak and (bb_squeeze or vol_low)
+    regime := 0
+// sinon on garde le régime précédent (hystérésis = stabilité)
+
+is_trending  = regime == 1
+is_ranging   = regime == 0
+is_volatile  = regime == -1
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  4. KERNEL REGRESSION ADAPTATIF AU RÉGIME                     ║
+// ╚════════════════════════════════════════════════════════════════╝
+// Bandwidth h s'adapte :
+//   - Trending  → h plus petit (réactif, suit la tendance)
+//   - Ranging   → h plus grand (lisse, évite le bruit)
+//   - Volatile  → h moyen, r augmenté (queue plus lourde)
+
+regime_h_mult = is_trending ? 0.8 : is_ranging ? 1.4 : 1.0
+regime_r_adj  = is_volatile ? kern_r * 1.5 : kern_r
+
+h_base   = atr_sma > 0 ? kern_len * (atr_val / atr_sma) : float(kern_len)
+h_adapt  = math.max(h_base * regime_h_mult, 3.0)
+r_adapt  = math.max(regime_r_adj, 1.0)
 
 // Kernel Nadaraya-Watson Rational Quadratic
-kernel_len   = input.int(25, "Kernel Lookback (h base)", minval=10, maxval=50)
-r_param      = input.float(8.0, "Relative Weighting (r)", minval=1.0, step=0.5)
-x0           = input.int(15, "Start Regression at Bar", minval=5)
-
-// Volatilité adaptative
-atr_len      = input.int(14, "ATR Length")
-atr_mult_bw  = input.float(1.0, "Multiplicateur bandwidth ATR", step=0.1)
-
-// Angle kernel (seuil adaptatif basé sur ATR, pas fixe)
-angle_atr_mult = input.float(0.3, "Seuil angle × ATR (adaptatif)", minval=0.05, step=0.05)
-
-// SL / TP
-atr_mult_sl  = input.float(1.2, "SL x ATR", step=0.05)
-rr           = input.float(1.8, "Risk:Reward", step=0.05)
-
-// EMA trend (simple, pas overfit)
-ema_len      = input.int(21, "EMA Trend Length")
-
-// MTF confirmation (optionnel, 1 seul filtre)
-use_mtf      = input.bool(true, "Filtre tendance HTF")
-htf_tf       = input.timeframe("15", "HTF Timeframe")
-htf_ema_len  = input.int(50, "HTF EMA Length")
-
-// ════════════════════════════════════════
-// ANTI-REPAINT : fonctions sécurisées
-// ════════════════════════════════════════
-
-// request.security anti-repaint : barmerge.lookahead_off + barstate.isconfirmed
-// On utilise [1] sur la source HTF pour garantir zéro repaint
-htf_ema_raw = request.security(syminfo.tickerid, htf_tf, ta.ema(close, htf_ema_len)[1], lookahead=barmerge.lookahead_off)
-
-// Valeur HTF confirmée uniquement sur barre clôturée
-htf_ema = barstate.isconfirmed ? htf_ema_raw : htf_ema_raw[1]
-
-// ════════════════════════════════════════
-// CALCULS DE BASE
-// ════════════════════════════════════════
-ema_trend = ta.ema(close, ema_len)
-atr_val   = ta.atr(atr_len)
-atr_sma   = ta.sma(atr_val, 20)
-
-// Bandwidth adaptative : h augmente en basse vol, diminue en haute vol
-// Protection division par zéro
-h_adapt = atr_sma > 0 ? kernel_len * (atr_val / atr_sma) * atr_mult_bw : float(kernel_len)
-
-// ════════════════════════════════════════
-// KERNEL REGRESSION NADARAYA-WATSON (RATIONAL QUADRATIC)
-// ════════════════════════════════════════
-// Formule : y_hat(x) = Sum[K((x-xi)/h) * yi] / Sum[K((x-xi)/h)]
-// K(u) = (1 + u^2 / (2*r))^(-r)   <- Rational Quadratic Kernel
-//
-// Anti-repaint : le kernel regarde uniquement le passé (i >= 0)
-// et on n'entre qu'en barre confirmée (barstate.isconfirmed)
-
-kernel_regression(src, h, r_val, start) =>
-    int lookback = kernel_len + start - 1
-    float sum_w = 0.0
-    float sum_yw = 0.0
-    for i = 0 to lookback
+// K(u) = (1 + u²/(2r))^(-r)
+kernel_nw(src, h, r_val, x0_val) =>
+    int lb = kern_len + x0_val - 1
+    float sw = 0.0
+    float sy = 0.0
+    for i = 0 to lb
         float u = i / math.max(h, 0.001)
         float w = math.pow(1.0 + (u * u) / (2.0 * r_val), -r_val)
-        sum_w  += w
-        sum_yw += src[i] * w
-    sum_w > 0 ? sum_yw / sum_w : src
+        sw += w
+        sy += src[i] * w
+    sw > 0 ? sy / sw : src
 
-k_line     = kernel_regression(close, h_adapt, r_param, x0)
-k_line_prev = k_line[1]
+k_line = kernel_nw(close, h_adapt, r_adapt, kern_x0)
 
-// ════════════════════════════════════════
-// ANGLE ADAPTATIF DU KERNEL
-// ════════════════════════════════════════
-// Slope normalisée par ATR → indépendante du prix
-// Seuil adaptatif : angle_threshold = angle_atr_mult (pas de degrés fixes = moins d'overfitting)
-slope_norm = atr_val > 0 ? (k_line - k_line_prev) / atr_val : 0.0
+// Kernel slope normalisée par ATR
+k_slope = atr_val > 0 ? (k_line - k_line[1]) / atr_val : 0.0
 
-// Seuil adaptatif : on compare la slope normalisée au multiplicateur
-// Plus la vol est haute, plus le seuil absolu est haut (via normalisation ATR)
-long_slope  = slope_norm > angle_atr_mult
-short_slope = slope_norm < -angle_atr_mult
+// Seuil de slope adaptatif au régime
+slope_thresh = is_trending ? 0.15 : is_ranging ? 0.35 : 0.25
+k_bull = k_slope > slope_thresh
+k_bear = k_slope < -slope_thresh
 
-// ════════════════════════════════════════
-// MOMENTUM ADAPTATIF (remplace les seuils fixes MFI/StochRSI)
-// ════════════════════════════════════════
-// Au lieu de seuils fixes (MFI > 53, StochRSI < 22) qui overfittent,
-// on utilise la dynamique relative : momentum en hausse/baisse
+// Kernel courbure (accélération) → détecte les retournements de vague
+k_accel = k_slope - k_slope[1]
 
-// RSI + sa moyenne mobile → momentum relatif
-rsi_val  = ta.rsi(close, 14)
-rsi_sma  = ta.sma(rsi_val, 10)
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  5. INDICATEURS ADAPTATIFS (seuils dynamiques par régime)     ║
+// ╚════════════════════════════════════════════════════════════════╝
 
-// Momentum haussier : RSI remonte au-dessus de sa moyenne depuis zone basse
-// Momentum baissier : RSI redescend sous sa moyenne depuis zone haute
-momentum_bull = rsi_val > rsi_sma and rsi_val[1] <= rsi_sma[1]  // croisement haussier
-momentum_bear = rsi_val < rsi_sma and rsi_val[1] >= rsi_sma[1]  // croisement baissier
+// --- RSI adaptatif ---
+rsi_val = ta.rsi(close, rsi_len)
+rsi_sma = ta.sma(rsi_val, 20)
+rsi_std = ta.stdev(rsi_val, 20)
 
-// ════════════════════════════════════════
-// CONDITIONS D'ENTRÉE (simplifiées, adaptatives)
-// ════════════════════════════════════════
-// Seulement 4 conditions robustes :
-// 1. Kernel en tendance (slope adaptative)
-// 2. Prix au bon côté de l'EMA trend
-// 3. Momentum RSI confirme
-// 4. (Optionnel) HTF aligné
-//
-// + Entrée uniquement sur barre confirmée (anti-repaint)
+// Bandes adaptatives du RSI : moyenne ± 1 stddev
+rsi_ob = rsi_sma + rsi_std    // surachat adaptatif
+rsi_os = rsi_sma - rsi_std    // survente adaptatif
 
-trend_bull = close > ema_trend
-trend_bear = close < ema_trend
+rsi_bull_cross = ta.crossover(rsi_val, rsi_os)    // sort de survente
+rsi_bear_cross = ta.crossunder(rsi_val, rsi_ob)   // sort de surachat
 
-htf_bull = not use_mtf or close > htf_ema
-htf_bear = not use_mtf or close < htf_ema
+// --- StochRSI adaptatif ---
+rsi_for_stoch = ta.rsi(close, stoch_len)
+stoch_rsi_raw = (rsi_for_stoch - ta.lowest(rsi_for_stoch, stoch_len)) /
+     math.max(ta.highest(rsi_for_stoch, stoch_len) - ta.lowest(rsi_for_stoch, stoch_len), 0.0001)
+stoch_k_val = ta.sma(stoch_rsi_raw * 100, stoch_k)
+stoch_d_val = ta.sma(stoch_k_val, stoch_d)
 
-longCondition  = barstate.isconfirmed
-     and long_slope
-     and trend_bull
-     and momentum_bull
-     and htf_bull
+// Seuils adaptatifs StochRSI par régime
+stoch_ob = is_trending ? 85.0 : is_ranging ? 75.0 : 80.0
+stoch_os = is_trending ? 15.0 : is_ranging ? 25.0 : 20.0
 
-shortCondition = barstate.isconfirmed
-     and short_slope
-     and trend_bear
-     and momentum_bear
-     and htf_bear
+stoch_bull = stoch_k_val < stoch_os and stoch_k_val > stoch_k_val[1]  // en survente + remontée
+stoch_bear = stoch_k_val > stoch_ob and stoch_k_val < stoch_k_val[1]  // en surachat + descente
 
-// ════════════════════════════════════════
-// POSITION SIZING ADAPTATIF
-// ════════════════════════════════════════
-sl_distance = atr_val * atr_mult_sl
+// --- MFI adaptatif ---
+mfi_val = ta.mfi(hlc3, mfi_len)
+mfi_sma = ta.sma(mfi_val, 20)
+mfi_std = ta.stdev(mfi_val, 20)
 
+// Bandes adaptatives du MFI
+mfi_ob = mfi_sma + mfi_std
+mfi_os = mfi_sma - mfi_std
+
+mfi_bull = mfi_val > mfi_sma and mfi_val[1] <= mfi_sma[1]  // croisement haussier
+mfi_bear = mfi_val < mfi_sma and mfi_val[1] >= mfi_sma[1]  // croisement baissier
+
+// --- CCI adaptatif ---
+cci_val = ta.cci(close, cci_len)
+cci_sma = ta.sma(cci_val, 30)
+cci_std = ta.stdev(cci_val, 30)
+
+// Bandes adaptatives du CCI
+cci_ob = cci_sma + cci_std
+cci_os = cci_sma - cci_std
+
+cci_bull = cci_val > cci_os and cci_val[1] <= cci_os[1]   // sort de zone basse
+cci_bear = cci_val < cci_ob and cci_val[1] >= cci_ob[1]   // sort de zone haute
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  6. PRICE ACTION ENGINE                                       ║
+// ╚════════════════════════════════════════════════════════════════╝
+
+// --- Structure de marché (HH/HL/LH/LL) ---
+ph = ta.pivothigh(high, pivot_len, pivot_len)
+pl = ta.pivotlow(low, pivot_len, pivot_len)
+
+var float last_ph = na
+var float prev_ph = na
+var float last_pl = na
+var float prev_pl = na
+
+if not na(ph)
+    prev_ph := last_ph
+    last_ph := ph
+if not na(pl)
+    prev_pl := last_pl
+    last_pl := pl
+
+// Structure haussière : Higher High + Higher Low
+hh = not na(last_ph) and not na(prev_ph) and last_ph > prev_ph
+hl = not na(last_pl) and not na(prev_pl) and last_pl > prev_pl
+bull_structure = hh and hl
+
+// Structure baissière : Lower High + Lower Low
+lh = not na(last_ph) and not na(prev_ph) and last_ph < prev_ph
+ll = not na(last_pl) and not na(prev_pl) and last_pl < prev_pl
+bear_structure = lh and ll
+
+// --- Candle Patterns adaptatifs ---
+body      = math.abs(close - open)
+full_range = high - low
+body_pct  = full_range > 0 ? body / full_range : 0.0
+
+upper_wick = high - math.max(close, open)
+lower_wick = math.min(close, open) - low
+
+// Bullish engulfing
+bull_engulf = close > open and close > open[1] and open < close[1] and open[1] > close[1] and body > body[1]
+
+// Bearish engulfing
+bear_engulf = close < open and close < close[1] and open > open[1] and open[1] < close[1] and body > body[1]
+
+// Pin bar haussier (longue mèche basse, petit corps en haut)
+pin_bull = lower_wick > body * 2 and upper_wick < body * 0.5 and full_range > 0
+
+// Pin bar baissier (longue mèche haute, petit corps en bas)
+pin_bear = upper_wick > body * 2 and lower_wick < body * 0.5 and full_range > 0
+
+// Bougie de force (corps dominant)
+strong_bull_candle = close > open and body_pct > body_ratio
+strong_bear_candle = close < open and body_pct > body_ratio
+
+// Score Price Action (adaptatif, pas binaire)
+pa_bull_score = (bull_engulf ? 2.0 : 0.0) + (pin_bull ? 1.5 : 0.0) + (strong_bull_candle ? 1.0 : 0.0) + (bull_structure ? 2.0 : 0.0)
+pa_bear_score = (bear_engulf ? 2.0 : 0.0) + (pin_bear ? 1.5 : 0.0) + (strong_bear_candle ? 1.0 : 0.0) + (bear_structure ? 2.0 : 0.0)
+
+// Seuil PA adaptatif au régime
+pa_thresh = is_trending ? 1.0 : is_ranging ? 2.0 : 1.5  // plus exigeant en range
+pa_bull = pa_bull_score >= pa_thresh
+pa_bear = pa_bear_score >= pa_thresh
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  7. VOLUME ADAPTATIF                                          ║
+// ╚════════════════════════════════════════════════════════════════╝
+vol_sma   = ta.sma(volume, vol_sma_len)
+vol_ratio = vol_sma > 0 ? volume / vol_sma : 1.0
+
+// Volume relatif adaptatif au régime
+vol_min_trend = 0.8   // en trend, on n'a pas besoin de gros volume
+vol_min_range = 1.3   // en range, il faut du volume pour casser
+vol_min_vol   = 1.0   // en volatile, volume moyen suffit
+vol_min = is_trending ? vol_min_trend : is_ranging ? vol_min_range : vol_min_vol
+
+vol_ok = vol_ratio >= vol_min
+
+// Climax volume (alerte de retournement potentiel)
+vol_climax_detected = vol_ratio > vol_climax
+
+// Dry-up (volume très bas → accumulation ou désintérêt)
+vol_dryup = vol_ratio < 0.5
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  8. MULTI-TIMEFRAME ADAPTATIF (anti-repaint)                  ║
+// ╚════════════════════════════════════════════════════════════════╝
+// Chaque TF fournit : tendance kernel + régime + momentum
+// Tout passe par safe_htf() → anti-repaint garanti
+
+// --- 15m ---
+ema_21_15m  = safe_htf(syminfo.tickerid, "15", ta.ema(close, 21))
+ema_50_15m  = safe_htf(syminfo.tickerid, "15", ta.ema(close, 50))
+rsi_15m     = safe_htf(syminfo.tickerid, "15", ta.rsi(close, 14))
+adx_15m     = safe_htf(syminfo.tickerid, "15", ta.rma(math.abs(ta.change(ta.rma(math.max(ta.change(high), 0), adx_len)) - ta.rma(math.max(-ta.change(low), 0), adx_len)) / math.max(ta.rma(math.max(ta.change(high), 0), adx_len) + ta.rma(math.max(-ta.change(low), 0), adx_len), 0.0001), adx_len) * 100)
+
+trend_15m_bull = use_15m ? (ema_21_15m > ema_50_15m and close > ema_21_15m) : true
+trend_15m_bear = use_15m ? (ema_21_15m < ema_50_15m and close < ema_21_15m) : true
+
+// --- 1h ---
+ema_21_1h   = safe_htf(syminfo.tickerid, "60", ta.ema(close, 21))
+ema_50_1h   = safe_htf(syminfo.tickerid, "60", ta.ema(close, 50))
+rsi_1h      = safe_htf(syminfo.tickerid, "60", ta.rsi(close, 14))
+
+trend_1h_bull = use_1h ? (ema_21_1h > ema_50_1h) : true
+trend_1h_bear = use_1h ? (ema_21_1h < ema_50_1h) : true
+
+// Momentum 1h : RSI dans la direction
+mom_1h_bull = use_1h ? (rsi_1h > 45) : true
+mom_1h_bear = use_1h ? (rsi_1h < 55) : true
+
+// --- 4h ---
+ema_21_4h   = safe_htf(syminfo.tickerid, "240", ta.ema(close, 21))
+ema_50_4h   = safe_htf(syminfo.tickerid, "240", ta.ema(close, 50))
+rsi_4h      = safe_htf(syminfo.tickerid, "240", ta.rsi(close, 14))
+
+trend_4h_bull = use_4h ? (ema_21_4h > ema_50_4h) : true
+trend_4h_bear = use_4h ? (ema_21_4h < ema_50_4h) : true
+
+// Score MTF alignement (0 à 3)
+mtf_bull_score = (trend_15m_bull ? 1 : 0) + (trend_1h_bull and mom_1h_bull ? 1 : 0) + (trend_4h_bull ? 1 : 0)
+mtf_bear_score = (trend_15m_bear ? 1 : 0) + (trend_1h_bear and mom_1h_bear ? 1 : 0) + (trend_4h_bear ? 1 : 0)
+
+// Seuil MTF adaptatif au régime
+mtf_min = is_trending ? 2 : is_ranging ? 3 : 2  // en range il faut TOUS les TF alignés
+mtf_bull = mtf_bull_score >= mtf_min
+mtf_bear = mtf_bear_score >= mtf_min
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  9. WAVE CATCHER : SCORING ADAPTATIF + ENTRÉES               ║
+// ╚════════════════════════════════════════════════════════════════╝
+// Chaque couche donne un score. Le seuil total s'adapte au régime.
+// En trending : on est plus agressif (seuil bas)
+// En range : on est conservateur (seuil haut)
+// En volatile : seuil moyen + trailing stop
+
+// --- Indicateur scores (chaque confirme = +1) ---
+ind_bull_score = (rsi_bull_cross ? 1.0 : 0.0) + (stoch_bull ? 1.0 : 0.0) + (mfi_bull ? 1.0 : 0.0) + (cci_bull ? 1.0 : 0.0)
+ind_bear_score = (rsi_bear_cross ? 1.0 : 0.0) + (stoch_bear ? 1.0 : 0.0) + (mfi_bear ? 1.0 : 0.0) + (cci_bear ? 1.0 : 0.0)
+
+// Indicateurs : au moins N confirment (adaptatif)
+ind_min = is_trending ? 1.0 : is_ranging ? 2.0 : 2.0
+ind_bull = ind_bull_score >= ind_min
+ind_bear = ind_bear_score >= ind_min
+
+// --- SCORE TOTAL WAVE ---
+// Kernel(2) + MTF(2) + Indicators(2) + PA(2) + Volume(1) = max 9
+wave_bull_score = (k_bull ? 2.0 : 0.0) + (mtf_bull ? 2.0 : 0.0) + (ind_bull ? 2.0 : 0.0) + (pa_bull ? 2.0 : 0.0) + (vol_ok ? 1.0 : 0.0)
+wave_bear_score = (k_bear ? 2.0 : 0.0) + (mtf_bear ? 2.0 : 0.0) + (ind_bear ? 2.0 : 0.0) + (pa_bear ? 2.0 : 0.0) + (vol_ok ? 1.0 : 0.0)
+
+// Seuil total adaptatif au régime
+wave_thresh = is_trending ? 5.0 : is_ranging ? 7.0 : 6.0
+
+// --- CONDITIONS FINALES (anti-repaint : barstate.isconfirmed) ---
+longCondition  = barstate.isconfirmed and wave_bull_score >= wave_thresh and not vol_dryup
+shortCondition = barstate.isconfirmed and wave_bear_score >= wave_thresh and not vol_dryup
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  10. POSITION SIZING + ENTRÉES / SORTIES ADAPTATIVES          ║
+// ╚════════════════════════════════════════════════════════════════╝
+
+// R:R adaptatif au régime
+rr_active = is_trending ? rr_trend : rr_range
+
+// SL adaptatif : plus large en volatile, plus serré en range
+sl_mult = is_volatile ? atr_sl * 1.3 : is_ranging ? atr_sl * 0.85 : atr_sl
+sl_dist = atr_val * sl_mult
+
+// --- Entrée LONG ---
 if longCondition
-    float entry_price = close
-    float stop_price  = entry_price - sl_distance
-    float risk_amount = strategy.equity * (risk_percent / 100.0)
-    float risk_per_unit = math.max(entry_price - stop_price, syminfo.mintick)
-    float qty_calc    = risk_amount / risk_per_unit
-    strategy.entry("Long", strategy.long, qty=math.max(qty_calc, syminfo.mintick))
+    float ep = close
+    float sl = ep - sl_dist
+    float risk_amt = strategy.equity * (risk_pct / 100.0)
+    float risk_unit = math.max(ep - sl, syminfo.mintick)
+    float qty = risk_amt / risk_unit
+    strategy.entry("Long", strategy.long, qty = math.max(qty, syminfo.mintick))
 
+// --- Entrée SHORT ---
 if shortCondition
-    float entry_price = close
-    float stop_price  = entry_price + sl_distance
-    float risk_amount = strategy.equity * (risk_percent / 100.0)
-    float risk_per_unit = math.max(stop_price - entry_price, syminfo.mintick)
-    float qty_calc    = risk_amount / risk_per_unit
-    strategy.entry("Short", strategy.short, qty=math.max(qty_calc, syminfo.mintick))
+    float ep = close
+    float sl = ep + sl_dist
+    float risk_amt = strategy.equity * (risk_pct / 100.0)
+    float risk_unit = math.max(sl - ep, syminfo.mintick)
+    float qty = risk_amt / risk_unit
+    strategy.entry("Short", strategy.short, qty = math.max(qty, syminfo.mintick))
 
-// ════════════════════════════════════════
-// SORTIES SL / TP
-// ════════════════════════════════════════
+// --- Sorties adaptatives ---
 if strategy.position_size > 0
     float avg = strategy.position_avg_price
-    strategy.exit("Exit Long", from_entry="Long",
-         stop  = avg - atr_val * atr_mult_sl,
-         limit = avg + atr_val * atr_mult_sl * rr)
+    strategy.exit("XL", from_entry = "Long",
+         stop  = avg - sl_dist,
+         limit = avg + sl_dist * rr_active)
 
 if strategy.position_size < 0
     float avg = strategy.position_avg_price
-    strategy.exit("Exit Short", from_entry="Short",
-         stop  = avg + atr_val * atr_mult_sl,
-         limit = avg - atr_val * atr_mult_sl * rr)
+    strategy.exit("XS", from_entry = "Short",
+         stop  = avg + sl_dist,
+         limit = avg - sl_dist * rr_active)
 
-// ════════════════════════════════════════
-// VISUEL
-// ════════════════════════════════════════
-plot(k_line, "Kernel Regression", color=color.new(color.purple, 0), linewidth=3)
-plot(ema_trend, "EMA Trend", color=color.new(color.orange, 0), linewidth=1)
+// --- Sortie d'urgence : retournement kernel + climax volume ---
+if strategy.position_size > 0 and k_bear and vol_climax_detected
+    strategy.close("Long", comment = "Kernel Reversal + Vol Climax")
+if strategy.position_size < 0 and k_bull and vol_climax_detected
+    strategy.close("Short", comment = "Kernel Reversal + Vol Climax")
 
-// Couleur kernel selon direction
-k_color = long_slope ? color.new(color.green, 70) : short_slope ? color.new(color.red, 70) : na
-bgcolor(k_color, title="Kernel Direction")
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  11. VISUELS                                                  ║
+// ╚════════════════════════════════════════════════════════════════╝
 
-plotshape(longCondition,  "LONG",  shape.triangleup,   location.belowbar, color.lime, size=size.small)
-plotshape(shortCondition, "SHORT", shape.triangledown, location.abovebar, color.red,  size=size.small)
+// Kernel
+plot(k_line, "Kernel", color = k_bull ? color.lime : k_bear ? color.red : color.gray, linewidth = 3)
 
-// ════════════════════════════════════════
-// ALERTES
-// ════════════════════════════════════════
-alertcondition(longCondition,  title="SCALP LONG",  message="LONG M5 BTC - Kernel Adaptatif")
-alertcondition(shortCondition, title="SCALP SHORT", message="SHORT M5 BTC - Kernel Adaptatif")
+// EMA 5m
+ema_fast = ta.ema(close, 9)
+ema_slow = ta.ema(close, 21)
+plot(ema_fast, "EMA 9", color = color.new(color.orange, 30), linewidth = 1)
+plot(ema_slow, "EMA 21", color = color.new(color.blue, 30), linewidth = 1)
+
+// Signaux
+plotshape(longCondition, "LONG", shape.triangleup, location.belowbar, color.lime, size = size.normal)
+plotshape(shortCondition, "SHORT", shape.triangledown, location.abovebar, color.red, size = size.normal)
+
+// Régime en background
+regime_color = is_trending ? color.new(color.green, 92) : is_ranging ? color.new(color.yellow, 92) : color.new(color.red, 92)
+bgcolor(regime_color, title = "Regime")
+
+// Scores dans le tableau
+var table scoreTable = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 70), frame_width = 1)
+if barstate.islast
+    table.cell(scoreTable, 0, 0, "REGIME", text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 1, 0, is_trending ? "TREND" : is_ranging ? "RANGE" : "VOLATILE",
+         text_color = is_trending ? color.lime : is_ranging ? color.yellow : color.red, text_size = size.small)
+    table.cell(scoreTable, 0, 1, "Kernel", text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 1, 1, str.tostring(k_slope, "#.###"), text_color = k_bull ? color.lime : k_bear ? color.red : color.gray, text_size = size.small)
+    table.cell(scoreTable, 0, 2, "MTF Score", text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 1, 2, str.tostring(mtf_bull_score) + " / " + str.tostring(mtf_bear_score), text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 0, 3, "Indic Score", text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 1, 3, str.tostring(ind_bull_score, "#.#") + " / " + str.tostring(ind_bear_score, "#.#"), text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 0, 4, "PA Score", text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 1, 4, str.tostring(pa_bull_score, "#.#") + " / " + str.tostring(pa_bear_score, "#.#"), text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 0, 5, "Volume", text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 1, 5, str.tostring(vol_ratio, "#.##") + "x", text_color = vol_ok ? color.lime : color.gray, text_size = size.small)
+    table.cell(scoreTable, 0, 6, "WAVE SCORE", text_color = color.white, text_size = size.small)
+    table.cell(scoreTable, 1, 6, "L:" + str.tostring(wave_bull_score, "#.#") + " S:" + str.tostring(wave_bear_score, "#.#") + " (>" + str.tostring(wave_thresh, "#.#") + ")",
+         text_color = color.yellow, text_size = size.small)
+
+// ╔════════════════════════════════════════════════════════════════╗
+// ║  12. ALERTES                                                  ║
+// ╚════════════════════════════════════════════════════════════════╝
+alertcondition(longCondition,  title = "WAVE LONG",  message = "LONG BTC M5 - Wave Score {{plot_0}} - Regime adaptatif")
+alertcondition(shortCondition, title = "WAVE SHORT", message = "SHORT BTC M5 - Wave Score {{plot_0}} - Regime adaptatif")
+alertcondition(is_trending and not is_trending[1], title = "REGIME → TREND", message = "Regime switch: TRENDING")
+alertcondition(is_ranging and not is_ranging[1],   title = "REGIME → RANGE", message = "Regime switch: RANGING")
+alertcondition(is_volatile and not is_volatile[1], title = "REGIME → VOLATILE", message = "Regime switch: VOLATILE")
