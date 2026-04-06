@@ -1,0 +1,197 @@
+//@version=6
+strategy("BTC M5 Scalp - Kernel Regression Adaptative (Anti-Repaint)",
+     overlay = true,
+     default_qty_type  = strategy.fixed,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.05,
+     slippage          = 4,
+     pyramiding        = 1,
+     initial_capital   = 10000,
+     currency          = currency.USD,
+     calc_on_every_tick = false
+     )
+
+// ════════════════════════════════════════
+// PARAMÈTRES
+// ════════════════════════════════════════
+risk_percent = input.float(1.0, "Risk % par trade", minval=0.5, maxval=2.0, step=0.1)
+
+// Kernel Nadaraya-Watson Rational Quadratic
+kernel_len   = input.int(25, "Kernel Lookback (h base)", minval=10, maxval=50)
+r_param      = input.float(8.0, "Relative Weighting (r)", minval=1.0, step=0.5)
+x0           = input.int(15, "Start Regression at Bar", minval=5)
+
+// Volatilité adaptative
+atr_len      = input.int(14, "ATR Length")
+atr_mult_bw  = input.float(1.0, "Multiplicateur bandwidth ATR", step=0.1)
+
+// Angle kernel (seuil adaptatif basé sur ATR, pas fixe)
+angle_atr_mult = input.float(0.3, "Seuil angle × ATR (adaptatif)", minval=0.05, step=0.05)
+
+// SL / TP
+atr_mult_sl  = input.float(1.2, "SL x ATR", step=0.05)
+rr           = input.float(1.8, "Risk:Reward", step=0.05)
+
+// EMA trend (simple, pas overfit)
+ema_len      = input.int(21, "EMA Trend Length")
+
+// MTF confirmation (optionnel, 1 seul filtre)
+use_mtf      = input.bool(true, "Filtre tendance HTF")
+htf_tf       = input.timeframe("15", "HTF Timeframe")
+htf_ema_len  = input.int(50, "HTF EMA Length")
+
+// ════════════════════════════════════════
+// ANTI-REPAINT : fonctions sécurisées
+// ════════════════════════════════════════
+
+// request.security anti-repaint : barmerge.lookahead_off + barstate.isconfirmed
+// On utilise [1] sur la source HTF pour garantir zéro repaint
+htf_ema_raw = request.security(syminfo.tickerid, htf_tf, ta.ema(close, htf_ema_len)[1], lookahead=barmerge.lookahead_off)
+
+// Valeur HTF confirmée uniquement sur barre clôturée
+htf_ema = barstate.isconfirmed ? htf_ema_raw : htf_ema_raw[1]
+
+// ════════════════════════════════════════
+// CALCULS DE BASE
+// ════════════════════════════════════════
+ema_trend = ta.ema(close, ema_len)
+atr_val   = ta.atr(atr_len)
+atr_sma   = ta.sma(atr_val, 20)
+
+// Bandwidth adaptative : h augmente en basse vol, diminue en haute vol
+// Protection division par zéro
+h_adapt = atr_sma > 0 ? kernel_len * (atr_val / atr_sma) * atr_mult_bw : float(kernel_len)
+
+// ════════════════════════════════════════
+// KERNEL REGRESSION NADARAYA-WATSON (RATIONAL QUADRATIC)
+// ════════════════════════════════════════
+// Formule : y_hat(x) = Sum[K((x-xi)/h) * yi] / Sum[K((x-xi)/h)]
+// K(u) = (1 + u^2 / (2*r))^(-r)   <- Rational Quadratic Kernel
+//
+// Anti-repaint : le kernel regarde uniquement le passé (i >= 0)
+// et on n'entre qu'en barre confirmée (barstate.isconfirmed)
+
+kernel_regression(src, h, r_val, start) =>
+    int lookback = kernel_len + start - 1
+    float sum_w = 0.0
+    float sum_yw = 0.0
+    for i = 0 to lookback
+        float u = i / math.max(h, 0.001)
+        float w = math.pow(1.0 + (u * u) / (2.0 * r_val), -r_val)
+        sum_w  += w
+        sum_yw += src[i] * w
+    sum_w > 0 ? sum_yw / sum_w : src
+
+k_line     = kernel_regression(close, h_adapt, r_param, x0)
+k_line_prev = k_line[1]
+
+// ════════════════════════════════════════
+// ANGLE ADAPTATIF DU KERNEL
+// ════════════════════════════════════════
+// Slope normalisée par ATR → indépendante du prix
+// Seuil adaptatif : angle_threshold = angle_atr_mult (pas de degrés fixes = moins d'overfitting)
+slope_norm = atr_val > 0 ? (k_line - k_line_prev) / atr_val : 0.0
+
+// Seuil adaptatif : on compare la slope normalisée au multiplicateur
+// Plus la vol est haute, plus le seuil absolu est haut (via normalisation ATR)
+long_slope  = slope_norm > angle_atr_mult
+short_slope = slope_norm < -angle_atr_mult
+
+// ════════════════════════════════════════
+// MOMENTUM ADAPTATIF (remplace les seuils fixes MFI/StochRSI)
+// ════════════════════════════════════════
+// Au lieu de seuils fixes (MFI > 53, StochRSI < 22) qui overfittent,
+// on utilise la dynamique relative : momentum en hausse/baisse
+
+// RSI + sa moyenne mobile → momentum relatif
+rsi_val  = ta.rsi(close, 14)
+rsi_sma  = ta.sma(rsi_val, 10)
+
+// Momentum haussier : RSI remonte au-dessus de sa moyenne depuis zone basse
+// Momentum baissier : RSI redescend sous sa moyenne depuis zone haute
+momentum_bull = rsi_val > rsi_sma and rsi_val[1] <= rsi_sma[1]  // croisement haussier
+momentum_bear = rsi_val < rsi_sma and rsi_val[1] >= rsi_sma[1]  // croisement baissier
+
+// ════════════════════════════════════════
+// CONDITIONS D'ENTRÉE (simplifiées, adaptatives)
+// ════════════════════════════════════════
+// Seulement 4 conditions robustes :
+// 1. Kernel en tendance (slope adaptative)
+// 2. Prix au bon côté de l'EMA trend
+// 3. Momentum RSI confirme
+// 4. (Optionnel) HTF aligné
+//
+// + Entrée uniquement sur barre confirmée (anti-repaint)
+
+trend_bull = close > ema_trend
+trend_bear = close < ema_trend
+
+htf_bull = not use_mtf or close > htf_ema
+htf_bear = not use_mtf or close < htf_ema
+
+longCondition  = barstate.isconfirmed
+     and long_slope
+     and trend_bull
+     and momentum_bull
+     and htf_bull
+
+shortCondition = barstate.isconfirmed
+     and short_slope
+     and trend_bear
+     and momentum_bear
+     and htf_bear
+
+// ════════════════════════════════════════
+// POSITION SIZING ADAPTATIF
+// ════════════════════════════════════════
+sl_distance = atr_val * atr_mult_sl
+
+if longCondition
+    float entry_price = close
+    float stop_price  = entry_price - sl_distance
+    float risk_amount = strategy.equity * (risk_percent / 100.0)
+    float risk_per_unit = math.max(entry_price - stop_price, syminfo.mintick)
+    float qty_calc    = risk_amount / risk_per_unit
+    strategy.entry("Long", strategy.long, qty=math.max(qty_calc, syminfo.mintick))
+
+if shortCondition
+    float entry_price = close
+    float stop_price  = entry_price + sl_distance
+    float risk_amount = strategy.equity * (risk_percent / 100.0)
+    float risk_per_unit = math.max(stop_price - entry_price, syminfo.mintick)
+    float qty_calc    = risk_amount / risk_per_unit
+    strategy.entry("Short", strategy.short, qty=math.max(qty_calc, syminfo.mintick))
+
+// ════════════════════════════════════════
+// SORTIES SL / TP
+// ════════════════════════════════════════
+if strategy.position_size > 0
+    float avg = strategy.position_avg_price
+    strategy.exit("Exit Long", from_entry="Long",
+         stop  = avg - atr_val * atr_mult_sl,
+         limit = avg + atr_val * atr_mult_sl * rr)
+
+if strategy.position_size < 0
+    float avg = strategy.position_avg_price
+    strategy.exit("Exit Short", from_entry="Short",
+         stop  = avg + atr_val * atr_mult_sl,
+         limit = avg - atr_val * atr_mult_sl * rr)
+
+// ════════════════════════════════════════
+// VISUEL
+// ════════════════════════════════════════
+plot(k_line, "Kernel Regression", color=color.new(color.purple, 0), linewidth=3)
+plot(ema_trend, "EMA Trend", color=color.new(color.orange, 0), linewidth=1)
+
+// Couleur kernel selon direction
+k_color = long_slope ? color.new(color.green, 70) : short_slope ? color.new(color.red, 70) : na
+bgcolor(k_color, title="Kernel Direction")
+
+plotshape(longCondition,  "LONG",  shape.triangleup,   location.belowbar, color.lime, size=size.small)
+plotshape(shortCondition, "SHORT", shape.triangledown, location.abovebar, color.red,  size=size.small)
+
+// ════════════════════════════════════════
+// ALERTES
+// ════════════════════════════════════════
+alertcondition(longCondition,  title="SCALP LONG",  message="LONG M5 BTC - Kernel Adaptatif")
+alertcondition(shortCondition, title="SCALP SHORT", message="SHORT M5 BTC - Kernel Adaptatif")
